@@ -1,0 +1,81 @@
+# Renders MINTED slab token media: works through the render queue on the orders server, then stops.
+#
+# Started by the orders server (repository_dispatch, event "render", sent by sync and create-order when renders
+# are queued) or by hand (Actions, render, Run workflow). There is deliberately no push or pull_request trigger:
+# a fork's pull request can never run this with the repository's secrets.
+#
+# Secrets (Settings, Secrets and variables, Actions): RENDER_API_URL, RENDER_WORKER_SECRET. Variables: SITE_URL
+# (required), CHROME_NO_SANDBOX (optional). See README.md. The secrets are given to the render step only.
+
+name: render
+
+on:
+  repository_dispatch:
+    types: [render]
+  workflow_dispatch:
+    inputs:
+      cert:
+        description: "Render only this cert's queued job (8 digits). Empty: the whole queue."
+        required: false
+        default: ""
+
+# One worker at a time. A wake-up that arrives while one runs waits; that queued run then finds the queue empty or
+# picks up what arrived since. Never cancelled mid-render.
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    # The worker starts no job it does not expect to finish within --budget (150 minutes, counting from when it
+    # starts); the 30 minutes left over cover setup and one slow job. A public repository's runners allow 6 hours.
+    timeout-minutes: 180
+    env:
+      # Required repository variable: the site whose render page is filmed (https://mnted.xyz for mainnet, the test
+      # site's URL for Sepolia). No default, so a worker repository never films the wrong site by accident.
+      SITE_URL: ${{ vars.SITE_URL }}
+      # Only if Chrome will not start with its sandbox on a runner (README, "If Chrome will not start"): a repository
+      # variable CHROME_NO_SANDBOX=1 turns it off. Unset by default.
+      CHROME_NO_SANDBOX: ${{ vars.CHROME_NO_SANDBOX || '' }}
+    steps:
+      - name: Check SITE_URL
+        run: |
+          if [ -z "$SITE_URL" ]; then echo "Set the repository variable SITE_URL (Settings, Secrets and variables, Actions, Variables)"; exit 1; fi
+          curl -fsS -o /dev/null --max-time 30 "${SITE_URL%/}/render/spin.html" || { echo "$SITE_URL/render/spin.html does not load: is SITE_URL right and the site live?"; exit 1; }
+      # Actions pinned to full commit SHAs (the tag each was at is in the comment), so a moved tag cannot change
+      # what runs next to the worker secret.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5   # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020   # v4.4.0
+        with:
+          node-version: 22
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-liberation
+      # Keep Chrome's sandbox: the page loads NFT art from other hosts. Ubuntu 24.04 blocks the unprivileged user
+      # namespaces the sandbox needs unless this is turned off (it changes this throwaway runner only).
+      - name: Let Chrome use its sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Check tools
+        run: |
+          google-chrome --version
+          ffmpeg -hide_banner -version | head -1
+          node --version
+      - name: Render the queue
+        env:
+          RENDER_API_URL: ${{ secrets.RENDER_API_URL }}
+          RENDER_WORKER_SECRET: ${{ secrets.RENDER_WORKER_SECRET }}
+          CERT: ${{ github.event.inputs.cert }}
+        run: |
+          if [ -n "$CERT" ] && ! printf '%s' "$CERT" | grep -Eq '^[0-9]{8}$'; then echo "cert must be 8 digits"; exit 1; fi
+          if [ -n "$CERT" ]; then
+            node slab-worker.mjs --card "$CERT" --gl swiftshader --budget 150
+          else
+            node slab-worker.mjs --gl swiftshader --budget 150
+          fi
