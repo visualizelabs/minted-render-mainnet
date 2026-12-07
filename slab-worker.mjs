@@ -23,8 +23,10 @@
 //
 // The worker holds no database key. render-jobs hands it one job at a time (public fields only: collection,
 // token id, ink, cert, run and number, the art snapshot's public URL) with a claim token, signed upload URLs for
-// the two exact files of that claim, and takes "done" or "fail" under the same claim. Progress goes to stderr;
-// stdout is one JSON line per job.
+// the two exact files of that claim, and takes "still-done", "done" or "fail" under the same claim. For a card the
+// still is uploaded and reported ("still-done") as soon as it is rendered, so the token shows the slab's own front
+// within minutes; the video follows, then "done". If publishing the still early fails, the job goes on and the
+// still is uploaded with the video as before. Progress goes to stderr; stdout is one JSON line per job.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -140,8 +142,10 @@ function ffmpeg(args) {
 /**
  * desc: { kind: "card" | "nocard", label, collection_key, collection, token_id, name, art, ink, cert, run, number }
  * Writes still.jpg (and loop.mp4 for a card) into outDir. Returns sizes and timings.
+ * onStill(jpgPath), if given, is awaited once the still is written and before the video starts; whatever it throws
+ * is logged and ignored (publishing the still early is a bonus, never a reason to fail the render).
  */
-export async function renderOne(desc, outDir, { work, keep = false, only = null, frames = null } = {}) {
+export async function renderOne(desc, outDir, { work, keep = false, only = null, frames = null, onStill = null } = {}) {
   mkdirSync(outDir, { recursive: true });
   const dir = mkdtempSync(join(work, "job-"));
   const base = { collection_key: desc.collection_key ?? null, collection: desc.collection ?? null, token_id: String(desc.token_id ?? ""), name: desc.name ?? null,
@@ -159,6 +163,7 @@ export async function renderOne(desc, outDir, { work, keep = false, only = null,
       ffmpeg(["-i", png, "-vf", `scale=${STILL.size}:${STILL.size}:flags=lanczos`, "-q:v", String(JPG_Q), "-pix_fmt", "yuvj444p", jpg]);
       out.files.image = jpg; out.ms.still = Date.now() - t; out.page = page.info; out.loadMs = page.loadMs;
       log(`still ${mode}: ${statSync(jpg).size} bytes, ${out.ms.still} ms (renderer ${page.info?.renderer ?? "n/a"})`);
+      if (onStill) { try { await onStill(jpg); } catch (e) { log(`publishing the still early failed (the job goes on): ${e.message}`); } }
     }
     if (desc.kind !== "nocard" && only !== "still") {
       const t = Date.now();
@@ -202,9 +207,16 @@ async function api(body) {
   if (!r.ok) throw new Error(`render-jobs ${body.action}: ${r.status} ${j?.error ?? ""}`.trim());
   return j;
 }
-async function put(url, file, type) {
-  const r = await fetch(url, { method: "PUT", headers: { "content-type": type, "cache-control": "max-age=31536000", "x-upsert": "false" }, body: readFileSync(file), signal: AbortSignal.timeout(120_000) });
-  if (!r.ok && r.status !== 409) throw new Error(`upload ${type}: ${r.status}`);   // 409: the same content name is already there
+/** Uploads one file to a signed URL, unless render-jobs says it is already stored (an earlier try of this job). */
+export async function put(target, file, type) {
+  if (target.stored === true) return;
+  const r = await fetch(target.signed_url, { method: "PUT", headers: { "content-type": type, "cache-control": "max-age=31536000", "x-upsert": "false" }, body: readFileSync(file), signal: AbortSignal.timeout(120_000) });
+  if (r.ok) return;
+  // The same content name is already there (an earlier try uploaded it; files are never overwritten): fine.
+  // Supabase answers that with 409, or with 400 and a "Duplicate" / "already exists" body.
+  const text = await r.text().catch(() => "");
+  if (r.status === 409 || (r.status === 400 && /duplicate|already exists/i.test(text))) return;
+  throw new Error(`upload ${type}: ${r.status}`);
 }
 
 async function runQueue(work) {
@@ -224,12 +236,25 @@ async function runQueue(work) {
     const h = hash12(job, version), outDir = join(work, `out-${job.id}`), t = Date.now();
     log(`job ${job.id}: slab ${job.slab_id} cert ${job.cert || "-"} kind ${job.kind} -> ${h}`);
     try {
-      const r = await renderOne(job, outDir, { work, keep: !!opt.keep });
-      const urls = await api({ action: "upload-urls", job_id: job.id, claim: job.claim, hash12: h });
-      await put(urls.image.signed_url, r.files.image, "image/jpeg");
-      if (r.files.video) await put(urls.video.signed_url, r.files.video, "video/mp4");
+      // Upload URLs are asked for once per job (both files' URLs at once) and kept: the still may go up early.
+      let urls = null, stillUp = false, stillAt = null;
+      const getUrls = async () => (urls ??= await api({ action: "upload-urls", job_id: job.id, claim: job.claim, hash12: h }));
+      // A card's still goes public as soon as it is rendered; the video takes far longer. (A NO CARD job is only a
+      // still: it is done straight after.)
+      const onStill = job.kind === "card" ? async (jpg) => {
+        const u = await getUrls();
+        await put(u.image, jpg, "image/jpeg");
+        stillUp = true;
+        const s = await api({ action: "still-done", job_id: job.id, claim: job.claim, hash12: h });
+        stillAt = Math.round((Date.now() - t) / 1000);
+        log(`job ${job.id}: still published after ${stillAt} s (refreshed ${s?.refreshed ?? null}); now the video`);
+      } : null;
+      const r = await renderOne(job, outDir, { work, keep: !!opt.keep, onStill });
+      await getUrls();
+      if (!stillUp) await put(urls.image, r.files.image, "image/jpeg");
+      if (r.files.video) await put(urls.video, r.files.video, "video/mp4");
       const fin = await api({ action: "done", job_id: job.id, claim: job.claim, hash12: h, renderer_version: version, seconds: Math.round((Date.now() - t) / 1000) });
-      console.log(JSON.stringify({ job: job.id, slab_id: job.slab_id, kind: job.kind, hash12: h, ok: true, refreshed: fin?.refreshed ?? null, seconds: Math.round((Date.now() - t) / 1000) }));
+      console.log(JSON.stringify({ job: job.id, slab_id: job.slab_id, kind: job.kind, hash12: h, ok: true, refreshed: fin?.refreshed ?? null, still_seconds: stillAt, seconds: Math.round((Date.now() - t) / 1000) }));
     } catch (e) {
       log(`job ${job.id} failed: ${e.message}`);
       try { await api({ action: "fail", job_id: job.id, claim: job.claim, error: String(e.message).slice(0, 300) }); } catch (e2) { log(`could not report the failure: ${e2.message}`); }
