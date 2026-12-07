@@ -4,6 +4,13 @@ Makes each slab token's media: a 1500 px JPG still of the slab's front (the toke
 1080 px, 24 fps MP4 of the slab holding on its front and making one eased turn, looping seamlessly (its
 `animation_url`). A cancelled card gets one plain NO CARD still and no video.
 
+For a card the still goes public first: as soon as it is rendered (about 2 minutes on a GitHub runner) the worker
+uploads it and reports `still-done`, and the token shows the slab's own front; the video follows (about 19 minutes
+more on a runner, measured on mainnet slab 1) and `done` adds it. Until the still exists the token has no image at
+all (owner decision, 7 Dec 2026: no generic placeholder stills). If the early still fails (for example the server
+does not have `still-done` yet), the worker logs it and goes on: the still is then uploaded with the video, as
+before.
+
 It draws nothing itself. It opens the site's own render page (`https://mnted.xyz/render/spin.html`, which uses the
 same `slab.js` and `slab3d.js` as the cert page) in headless Chrome, captures every frame and encodes with ffmpeg.
 So a render always matches what the site shows, and a site deploy that changes the slab's look changes the
@@ -19,19 +26,22 @@ create-order / sync (orders server)          render-jobs (orders server)        
   card stored or changed  ──trigger──▶  slab_renders queue
   renders queued, nobody working ── repository_dispatch "render" ──────────────────▶  workflow starts
                                        claim ◀──────────────────────────────────────  slab-worker.mjs
-                                       upload-urls (signed, one per file) ◀─────────  renders, uploads
+                                       upload-urls (signed, one per file) ◀─────────  renders the still, uploads it
+                                       still-done ──▶ OpenSea refresh (mainnet) ◀────  reports the still
+                                                                                      renders the video, uploads it
                                        done ──▶ OpenSea refresh (mainnet) ◀──────────  reports
-token metadata (metadata function) serves the newest finished render of the card as it is now
+token metadata (metadata function) serves the newest finished render of the card as it is now, else the newest
+published still of it (no video yet), else no image at all
 ```
 
 The worker holds only `RENDER_WORKER_SECRET`. With it, it can claim a job (public fields: collection, token id,
-ink, cert, run and number, the art's public URL), get signed upload URLs for one content name per claim, and mark
-the job done or failed under that claim. It cannot read orders, wallets, emails or addresses.
+ink, cert, run and number, the art's public URL), get signed upload URLs for one content name per claim, publish
+the still early, and mark the job done or failed under that claim. It cannot read orders, wallets, emails or addresses.
 
 **If the worker secret leaks** (it is in this repository's Actions secrets and on the Mac), whoever holds it can
 claim queued jobs, which delays them (three tries each), and for a job it holds, upload one JPG and one MP4 that
 become that slab's token media. The bucket takes image and MP4 types only, 30 MB a file at most, and nothing
-stored can be overwritten; `done` checks both files are stored with the right type first. It cannot touch a slab
+stored can be overwritten; `still-done` and `done` check the files are stored with the right type first. It cannot touch a slab
 that has no queued job. What to do: make a new secret, set it in both places (step 3 and step 5 below), then
 requeue what was rendered while it was out (`select render_requeue('{"all":true}')` in the SQL editor).
 
@@ -43,7 +53,7 @@ is the more powerful key there anyway.
 ## Set it up (the owner, once)
 
 Do this **after** the server side is live, or the test run in step 6 fails: the site serves
-`render/spin.html` (and the three `render/*.jpg` stills), migration 0006 is applied, the `slab-media` bucket exists,
+`render/spin.html`, migrations 0006 and 0014 are applied, the `slab-media` bucket exists,
 and the `render-jobs` function is deployed with `RENDER_WORKER_SECRET` set (server/README.md, "Rolling out 0006").
 
 1. **Create the repository.** On GitHub: New repository, name `minted-render` (any name works), **Public**,
@@ -133,9 +143,10 @@ node slab-worker.mjs --local --payload job.json --out ./out --site http://localh
 ```
 
 `{"kind":"nocard","label":"NO CARD"}` (with or without a collection and token) makes a NO CARD still. The three
-generic stills the metadata uses while a slab has no render of its own (`render/no-card-yet.jpg`,
-`render/card-ordered.jpg`, `render/no-card.jpg` on the site) were made this way with the labels `NO CARD YET`,
-`CARD ORDERED` and `NO CARD`.
+generic stills on the site (`render/no-card-yet.jpg`, `render/card-ordered.jpg`, `render/no-card.jpg`) were made
+this way with the labels `NO CARD YET`, `CARD ORDERED` and `NO CARD`. Token metadata no longer uses them (since
+7 Dec 2026 a slab with no render of its own has no image); they stay on the site only because metadata a
+marketplace cached before then may still point at them.
 
 Options: `--site <url>`, `--gl swiftshader|gpu` (default: gpu on macOS, swiftshader elsewhere), `--keep` (keep
 the frames), `--work <dir>`, `--budget <minutes>` (queue mode; default 150: it starts no job it does not expect to
@@ -163,7 +174,10 @@ URL. Files are uploaded once and never overwritten.
   it again once nobody has claimed a job for 15 minutes).
 - A job that dies mid-render is handed out again after 30 minutes (with a new claim token, so the dead worker can
   no longer finish or fail it), three tries in all, then marked failed (`render_stats` in SQL lists failures;
-  `render_requeue` queues a card again). The server also wakes the worker for such a job.
+  `render_requeue` queues a card again). The server also wakes the worker for such a job. A retry renders the same
+  content name, so a still (or video) an earlier try stored is not uploaded again: `upload-urls` marks it
+  `stored: true`, and an upload refused as a duplicate (409, or 400 "Duplicate") counts as stored. A still the
+  earlier try published stays on the token meanwhile.
 - A slab that takes a runner more than 30 minutes would be handed out again while still rendering, if a second
   worker (the Mac) runs at the same time; only one of the two results is kept. Measure on the first run.
 - Fonts: the card's type comes from the site (its own font files and Google Fonts), fetched by the page.
